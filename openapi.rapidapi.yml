@@ -1,0 +1,2672 @@
+openapi: 3.1.0
+info:
+  title: MilliHash API
+  version: v1.0.0
+  description: |-
+    MilliHash REST API for asset registration, verification, project lineage, portfolio management, and opt-in similarity search.
+
+    Authenticated routes require `X-RapidAPI-Key`. Public verification routes (`/verify`, certificates, anchors, chain verify, `/stats`, `/sample`) require no auth and return the same responses as the free edge.
+  x-logo:
+    url: logo.png
+    backgroundColor: '#FFFFFF'
+servers:
+  - url: https://millihash.p.rapidapi.com
+    description: RapidAPI authenticated ingress
+tags:
+  - name: Registrations
+    description: Register assets and refresh discovery fingerprints
+  - name: Project Lineage
+    description: Create projects and append versions
+  - name: Registrant Portfolio
+    description: List registrations/projects and download certificates
+  - name: Public Verification
+    description: Verify assets, certificates, anchors, chains; public stats and sample
+  - name: Similarity Search
+    description: Opt-in semantic text similarity search and samples
+  - name: Plan
+    description: Current plan and upload / query ceilings
+paths:
+  /registrations:
+    get:
+      operationId: List your registrations
+      summary: List your registrations
+      description: |
+        Cursor-paginated registry of registrations you own (page size 50).
+        Default sort: `tsaTimestamp` descending. Optional `sort` / `direction`;
+        tie-break is always `registrationId` ascending.
+        Rows include digests, labels, display name, and anchor state (no per-row anchor lookup).
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a prior `nextPageCursor`. Omit for the first page.
+          schema:
+            type: string
+        - name: sort
+          in: query
+          required: false
+          description: |
+            Primary sort field. `label` uses display-name order (`internalLabel`, then `label`).
+            Default `tsaTimestamp`.
+          schema:
+            type: string
+            enum:
+              - tsaTimestamp
+              - label
+              - bitcoinBlockConfirmationTime
+            default: tsaTimestamp
+        - name: direction
+          in: query
+          required: false
+          description: |
+            Sort direction. Defaults: `tsaTimestamp` / `bitcoinBlockConfirmationTime` → `desc`;
+            `label` → `asc`.
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: Registry page
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/RegistryListingResponse'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistryListingResponse'
+        '400':
+          description: Invalid cursor, sort, or direction
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    post:
+      operationId: Register an asset
+      summary: Register an asset
+      description: |
+        Hash the asset (or accept a client-supplied SHA-256), timestamp a version commitment with
+        RFC 3161 TSA, persist the registration, and enqueue Bitcoin anchoring.
+
+        - **JSON** — text (`text`) or client-supplied (`hash`); no body `contentType`.
+        - **Multipart** — required `file` + optional `mediaType` (sniff if omitted).
+        - Asset bytes are never stored — only digests and metadata.
+        - Same proof digest by the same caller → 409; other callers may succeed with a prior-registration notice.
+      tags:
+        - Registrations
+      security:
+        - RapidApiKey: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ServerComputedMultipartRequest'
+          application/vnd.millihash.v1+json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ServerComputedJsonRequest'
+                - $ref: '#/components/schemas/ClientSuppliedJsonRequest'
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ServerComputedJsonRequest'
+                - $ref: '#/components/schemas/ClientSuppliedJsonRequest'
+      responses:
+        '201':
+          description: |
+            Registration created. May include `priorRegistrationNotice` when other registrants
+            already hold overlapping proof digests (earliest TSA + later count; never identities).
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/RegistrationCreatedResponse'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationCreatedResponse'
+        '400':
+          description: Validation error (hash, media type, label size, registrantRole, …)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Duplicate proof digest for this caller (DUPLICATE_HASH / DUPLICATE_HASH_RACE)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/DuplicateRegistrationResponse'
+        '413':
+          description: Asset or text exceeds plan limits
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: All TSA providers exhausted
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /registrations/{registrationId}:
+    patch:
+      operationId: Update registration labels
+      summary: Update registration labels
+      description: |
+        Patch any subset of `labelPublic`, `internalLabel`, and `discoverability`.
+        Immutable `label` and proof digests are rejected.
+        `labelPublic=true` with an empty label → 400.
+        `discoverability` requires similarity opt-in → else 400 `SIMILARITY_NOT_OPTED_IN`.
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: registrationId
+          in: path
+          required: true
+          description: Registration to update (must be yours)
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/vnd.millihash.v1+json:
+            schema:
+              $ref: '#/components/schemas/RegistrationLabelPatchRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrationLabelPatchRequest'
+      responses:
+        '200':
+          description: Updated label metadata
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/RegistrationLabelPatchResponse'
+        '400':
+          description: Invalid patch (empty public label, unknown fields, not opted in, or internal label too large)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Not the asset registrant
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Registration not found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /registrations/{registrationId}/fingerprint-refreshes:
+    post:
+      operationId: Refresh discovery fingerprints
+      summary: Refresh discovery fingerprints
+      description: |
+        Re-upload the **original** asset for a registration you own. Proof digests, version commitment,
+        and original TSA stay unchanged. On success, MilliHash adds discovery fingerprints, advances
+        `fingerprintSetVersion`, and creates a separately timestamped / anchored `FingerprintRefresh`.
+
+        - **JSON** — `{ "text": "..." }` for text registrations.
+        - **Multipart** — `file` + optional `mediaType`.
+        - Proof match required (any overlapping proof hex); else 409 `PROOF_HASH_MISMATCH`.
+        - Does not consume registration quota.
+      tags:
+        - Registrations
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: registrationId
+          in: path
+          required: true
+          description: Registration to refresh (must be yours)
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/FingerprintRefreshMultipartRequest'
+          application/vnd.millihash.v1+json:
+            schema:
+              $ref: '#/components/schemas/FingerprintRefreshJsonRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FingerprintRefreshJsonRequest'
+      responses:
+        '201':
+          description: Fingerprint refresh committed
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/FingerprintRefreshCreatedResponse'
+        '400':
+          description: Validation error (HASH_FORMAT_INVALID | MEDIA_TYPE_UNRESOLVED | MEDIA_TYPE_MISMATCH | TEXT_ENCODING_INVALID | SIMILARITY_TEXT_ONLY)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Authentication required (AUTH_REQUIRED)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: |
+            `NOT_ASSET_REGISTRANT` (caller is not the registrant) or `FINGERPRINT_NOT_ENTITLED` (zero entitled
+            discovery producers for plan + media type — plan-upgrade signal)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Registration not found (REGISTRATION_NOT_FOUND)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: |
+            `PROOF_HASH_MISMATCH` (no proof digest overlap) or `FINGERPRINT_REFRESH_RACE` (concurrent refresh lost;
+            body includes `winnerFingerprintRefreshId` when the winner is already durable)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: All TSA providers exhausted (TSA_PROVIDERS_EXHAUSTED); no refresh, no version bump
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Every entitled fingerprint producer failed (FINGERPRINT_PRODUCERS_FAILED); nothing committed
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /certificates/{certificateId}:
+    get:
+      operationId: Download certificate PDF
+      summary: Download certificate PDF
+      description: |
+        Renders the certificate PDF on demand for a registration you own.
+        Same renderer version → byte-identical PDFs on repeat download.
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: certificateId
+          in: path
+          required: true
+          description: Certificate UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Certificate PDF
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: Label-based filename when present; otherwise certificateId.
+              examples:
+                labelBased:
+                  value: attachment; filename="millihash-my-asset.pdf"
+                idFallback:
+                  value: attachment; filename="millihash-certificate-6d0915e7-4f86-4f99-987e-57f8f83e8354.pdf"
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Not the asset registrant
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Certificate not found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /certificates/{certificateId}/anchored:
+    get:
+      operationId: Download anchored certificate PDF
+      summary: Download anchored certificate PDF
+      description: |
+        Renders the Layer-1 + Bitcoin-anchored certificate PDF when the anchor is Confirmed.
+        Pending / Stamped / Failed → 409 `ANCHOR_NOT_CONFIRMED`.
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: certificateId
+          in: path
+          required: true
+          description: Certificate UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Anchored certificate PDF
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              examples:
+                labelBased:
+                  value: attachment; filename="millihash-anchored-my-asset.pdf"
+                idFallback:
+                  value: attachment; filename="millihash-anchored-certificate-6d0915e7-4f86-4f99-987e-57f8f83e8354.pdf"
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Not the asset registrant
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Certificate not found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Anchor not Confirmed
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /projects:
+    get:
+      operationId: List your projects
+      summary: List your projects
+      description: |
+        Cursor-paginated list of projects you own (page size 50).
+        Ordered by `createdAt` descending, then `projectId` ascending.
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a prior `nextPageCursor`. Omit for the first page.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Project list page
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ProjectListPage'
+        '400':
+          description: Invalid cursor
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    post:
+      operationId: Create a project (genesis version)
+      summary: Create a project (genesis version)
+      description: |
+        Creates a project and version 1 registration from the same JSON/multipart shapes as
+        `POST /registrations`. Consumes one registration quota unit.
+      tags:
+        - Project Lineage
+      security:
+        - RapidApiKey: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ServerComputedMultipartRequest'
+          application/vnd.millihash.v1+json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ServerComputedJsonRequest'
+                - $ref: '#/components/schemas/ClientSuppliedJsonRequest'
+      responses:
+        '201':
+          description: Project created with genesis version
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ProjectCreatedResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Document hash already claimed (standalone or chain)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          description: Asset exceeds plan limits
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: TSA providers exhausted
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /projects/{projectId}:
+    get:
+      operationId: Get project detail
+      summary: Get project detail
+      description: Returns a project you own, including an ordered version timeline.
+      tags:
+        - Registrant Portfolio
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          description: Project id (must be yours)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Project detail
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ProjectDetail'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Not the project registrant
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Project not found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /projects/{projectId}/versions:
+    post:
+      operationId: Append a project version
+      summary: Append a project version
+      description: |
+        Adds version N+1 with a chained `contentHash`. Send `X-Project-Head-Content-Hash`
+        equal to the current head commitment or the request fails with a head conflict (409).
+      tags:
+        - Project Lineage
+      security:
+        - RapidApiKey: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          description: Project to append to (must be yours)
+          schema:
+            type: string
+            format: uuid
+        - name: X-Project-Head-Content-Hash
+          in: header
+          required: true
+          schema:
+            type: string
+            pattern: ^[0-9a-f]{64}$
+          description: Current head `contentHash` (optimistic concurrency / CAS)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ServerComputedMultipartRequest'
+          application/vnd.millihash.v1+json:
+            schema:
+              $ref: '#/components/schemas/ServerComputedJsonRequest'
+      responses:
+        '201':
+          description: Version appended
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/VersionAppendedResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Not project registrant
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Project not found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Head conflict, VERSION_UNCHANGED, or document hash claim rejected
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /projects/{projectId}/chain/verify:
+    get:
+      operationId: Verify a project chain
+      summary: Verify a project chain
+      description: |
+        Checks sequential version numbers and `contentHash` links for a project.
+        Public; no ownership required.
+      tags:
+        - Public Verification
+      security: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          description: Project UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chain verification outcome
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ChainVerificationOutcome'
+        '429':
+          description: Rate limited
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /verify:
+    post:
+      operationId: Verify an asset
+      summary: Verify an asset
+      description: |
+        Hash the upload with the same normalization as registration and look up exact proof matches.
+
+        - **Multipart** — `contentType=binary` + `file`.
+        - **JSON** — `contentType=text` + `text`.
+        - Does not re-extract C2PA from the upload; echoes stored metadata only.
+      tags:
+        - Public Verification
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/VerifyBinaryMultipartRequest'
+          application/vnd.millihash.v1+json:
+            schema:
+              $ref: '#/components/schemas/VerifyTextJsonRequest'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyTextJsonRequest'
+      responses:
+        '200':
+          description: Hit or explicit not-found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/AssetVerificationResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '413':
+          description: Asset too large
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Rate limited
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /certificates/{id}/verify:
+    get:
+      operationId: Verify a certificate
+      summary: Verify a certificate
+      description: |
+        Look up by certificate UUID or 64-char SHA-256 hex (case-insensitive).
+        Validates the TSA token and optional LTV chain. Does not return anchor state or PDF bytes.
+        `shareableUrl` is always keyed by certificate id.
+      tags:
+        - Public Verification
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Certificate UUID or SHA-256 hex
+      responses:
+        '200':
+          description: Hit or not-found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/CertificateVerificationResponse'
+        '400':
+          description: Invalid hash format
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Rate limited
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /anchors/{registrationId}:
+    get:
+      operationId: Get Bitcoin anchor status
+      summary: Get Bitcoin anchor status
+      description: |
+        Look up by certificate UUID or SHA-256 hex. Returns the anchor job snapshot.
+        Certificate validity is independent of anchor state (`certificateStillValid` is always true on a hit).
+      tags:
+        - Public Verification
+      security: []
+      parameters:
+        - name: registrationId
+          in: path
+          required: true
+          description: Certificate UUID or SHA-256 hex
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Anchor status or not-found
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/AnchorStatusResponse'
+        '400':
+          description: Invalid hash format
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Rate limited
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /anchors/{registrationId}/ots:
+    get:
+      operationId: Download OpenTimestamps proof
+      summary: Download OpenTimestamps proof
+      description: Returns raw `.ots` bytes when the anchor is Confirmed; otherwise 404.
+      tags:
+        - Public Verification
+      security: []
+      parameters:
+        - name: registrationId
+          in: path
+          required: true
+          description: Certificate UUID or SHA-256 hex
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OTS proof bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: No confirmed proof for this id
+        '429':
+          description: Rate limited
+  /stats:
+    get:
+      operationId: Get public activity stats
+      summary: Get public activity stats
+      description: |
+        Aggregate service activity for public pages. Always includes `timestampStandard` and
+        `anchoring`. Optional fields appear only when thresholds are met (never zero-padded).
+        No hashes, labels, or registrant data. Cached up to 60 seconds.
+      tags:
+        - Public Verification
+      security: []
+      responses:
+        '200':
+          description: Public activity stats
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/PublicStatsResponse'
+        '429':
+          description: Rate limited
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /sample:
+    get:
+      operationId: Get the sample proof
+      summary: Get the sample proof
+      description: |
+        Returns a MilliHash-registered text sample so you can try `POST /verify`
+        without your own content. Submit `text` unchanged with `contentType=text`.
+      tags:
+        - Public Verification
+      security: []
+      responses:
+        '200':
+          description: Sample proof
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/SampleProofResponse'
+        '404':
+          description: Sample not available on this deployment
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Rate limited
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /me/plan:
+    get:
+      operationId: Get current plan limits
+      summary: Get current plan limits
+      description: |
+        Returns the caller's subscription plan and byte ceilings for asset upload
+        and similarity query text.
+      tags:
+        - Plan
+      security:
+        - RapidApiKey: []
+      responses:
+        '200':
+          description: Plan and limits for the authenticated caller
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/MePlan'
+              example:
+                plan: BASIC
+                maxAssetUploadSize: 10485760
+                maxSimilarityQuerySize: 65536
+                nextPlan: PRO
+        '401':
+          description: Authentication required
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /similarity/searches:
+    post:
+      tags:
+        - Similarity Search
+      operationId: Search similar registrations
+      security:
+        - RapidApiKey: []
+      summary: Search similar registrations
+      description: |
+        Embed the query and return ranked opted-in registrations as similarity candidates.
+
+        - Your own registrations can appear as normal rows (`isOwn`).
+        - In **idea** mode, other users' `hidden` hits contribute only to `privateMatchCount`.
+        - In **wording** mode, those hidden hits are omitted entirely.
+        - Query text is normalized (`text-normalized-v2`) before size checks and embedding.
+        - Page with `limit` (default 10, max 50) and `cursor` from a prior `nextPageCursor`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimilaritySearchRequest'
+            example:
+              query: An essay about tidal energy along rocky coasts.
+              mode: idea
+              includeSamples: false
+              limit: 10
+      responses:
+        '200':
+          description: Ranked results (may be empty)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/SimilaritySearchResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: QUERY_EMPTY | INVALID_SEARCH_MODE | INVALID_LIMIT | INVALID_CURSOR
+        '401':
+          $ref: '#/components/responses/Error'
+          description: AUTH_REQUIRED
+        '413':
+          $ref: '#/components/responses/Error'
+          description: QUERY_TOO_LARGE
+        '429':
+          $ref: '#/components/responses/Error'
+          description: RATE_LIMITED
+        '503':
+          $ref: '#/components/responses/Error'
+          description: SIMILARITY_UNAVAILABLE (Retry-After set)
+  /samples/similarity:
+    get:
+      tags:
+        - Similarity Search
+      operationId: List built-in similarity samples
+      security:
+        - RapidApiKey: []
+      summary: List built-in similarity samples
+      description: |
+        Returns MilliHash-authored sample passages with paraphrase, weak, and unrelated
+        query variants for trying search without registering your own text.
+      responses:
+        '200':
+          description: Sample set (5–10 items)
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/SimilaritySamplesResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+          description: AUTH_REQUIRED
+  /registrations/{registrationId}/similarity-overlap:
+    get:
+      tags:
+        - Similarity Search
+      operationId: Overlap for an owned opted-in registration
+      security:
+        - RapidApiKey: []
+      summary: Overlap for an owned opted-in registration
+      description: |
+        After you opt a registration into similarity, returns earlier candidates that overlap
+        it. While indexing `status` is `pending`, `results` are empty. Caller must own the registration.
+      parameters:
+        - name: registrationId
+          in: path
+          required: true
+          description: Registration to check (must be yours and similarity-opted-in)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Overlap status and optional candidate rows
+          content:
+            application/vnd.millihash.v1+json:
+              schema:
+                $ref: '#/components/schemas/SimilarityOverlapResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: SIMILARITY_NOT_OPTED_IN
+        '401':
+          $ref: '#/components/responses/Error'
+          description: AUTH_REQUIRED
+        '404':
+          $ref: '#/components/responses/Error'
+          description: REGISTRATION_NOT_FOUND
+components:
+  securitySchemes:
+    RapidApiKey:
+      type: apiKey
+      in: header
+      name: X-RapidAPI-Key
+      description: API key identifying the caller
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required:
+        - errors
+      additionalProperties: false
+      properties:
+        errors:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required:
+              - type
+              - code
+              - message
+            additionalProperties: false
+            properties:
+              type:
+                type: string
+                description: Jackson type identifier (e.g. WftValidationError, WftAuthorizationError)
+              code:
+                type: string
+                description: Stable programmatic error code
+                pattern: ^[A-Z][A-Z0-9_]*$
+              message:
+                type: string
+                description: Human-readable, user-safe message
+    MePlan:
+      type: object
+      additionalProperties: false
+      required:
+        - plan
+        - maxAssetUploadSize
+        - maxSimilarityQuerySize
+        - nextPlan
+      properties:
+        plan:
+          type: string
+          enum:
+            - BASIC
+            - PRO
+            - ULTRA
+            - MEGA
+          description: Current plan tier
+        maxAssetUploadSize:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Max server-computed asset size in bytes (file or UTF-8 text)
+        maxSimilarityQuerySize:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Max similarity search query size in UTF-8 bytes (after normalization)
+        nextPlan:
+          nullable: true
+          description: Next upgrade tier, or null on MEGA
+          oneOf:
+            - type: string
+              enum:
+                - PRO
+                - ULTRA
+                - MEGA
+            - type: 'null'
+    ContentDigest:
+      type: object
+      required:
+        - role
+        - algorithm
+        - transform
+        - digestHex
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum:
+            - proof
+            - discovery
+          description: |
+            `proof` — claimed, committed, and verifiable via `POST /verify`.
+            `discovery` — media similarity fingerprints only; never claimed or proof.
+        algorithm:
+          type: string
+          description: |
+            Proof: `sha256`. Discovery: `pdq` (+ rotation/flip variants), `imagehash-phash`,
+            `vpdq`, `chromaprint`.
+        transform:
+          type: string
+          description: |
+            Versioned transform id. Proof examples: `bytes-raw-v1`, `literal-v1`,
+            `text-normalized-v2`, `client-supplied-v1`.
+        digestHex:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Lowercase hex digest
+    RegistrationCreatedResponse:
+      type: object
+      required:
+        - registrationId
+        - hash
+        - digests
+        - submissionMode
+        - registrantRole
+        - label
+        - labelPublic
+        - tsaTimestamp
+        - tsaProvider
+        - certificateUrl
+        - keepOriginalsNotice
+      additionalProperties: false
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+          description: New registration id
+        hash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest (compat alias of the designated proof)
+        digests:
+          type: array
+          minItems: 1
+          description: Typed proof (and any discovery) digests
+          items:
+            $ref: '#/components/schemas/ContentDigest'
+        fingerprintSetVersion:
+          type: string
+          description: |
+            Entitled discovery-fingerprint producer set for this media type and plan
+            (present when at least one producer was entitled). Images: all plans; video/audio: PRO+.
+        contentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Version commitment hex over proof digests only
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+            - client-supplied
+        registrantRole:
+          type: string
+          enum:
+            - creator
+            - witness
+        label:
+          type: string
+          description: Immutable display label (may be empty)
+        labelPublic:
+          type: boolean
+        internalLabel:
+          type: string
+          nullable: true
+          description: Private name; present on authenticated create
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          description: Present when opted into similarity
+        similarityIndexStatus:
+          type: string
+          enum:
+            - pending
+            - indexed
+            - failed
+          description: '`pending` on opt-in create; omitted when not opted in'
+        tsaTimestamp:
+          type: string
+          format: date-time
+          description: TSA timestamp (UTC, ms)
+        tsaProvider:
+          type: string
+          description: TSA provider that issued the token
+        certificateUrl:
+          type: string
+          format: uri-reference
+          description: Relative URL to download the certificate PDF
+        keepOriginalsNotice:
+          type: string
+          minLength: 1
+          description: Reminder to keep original files for future refresh / re-verify
+        c2pa:
+          $ref: '#/components/schemas/C2paMetadata'
+        priorRegistrationNotice:
+          $ref: '#/components/schemas/PriorRegistrationNotice'
+    DuplicateRegistrationResponse:
+      allOf:
+        - $ref: '#/components/schemas/ErrorEnvelope'
+        - type: object
+          required:
+            - existingRegistration
+          properties:
+            existingRegistration:
+              $ref: '#/components/schemas/RegistrationSummary'
+    FingerprintRefreshCreatedResponse:
+      type: object
+      required:
+        - fingerprintRefreshId
+        - registrationId
+        - linkKind
+        - sequence
+        - originalProofHash
+        - digests
+        - fingerprintSetVersion
+        - tsaTimestamp
+        - tsaProvider
+        - createdAt
+        - lineage
+        - keepOriginalsNotice
+      additionalProperties: false
+      properties:
+        fingerprintRefreshId:
+          type: string
+          description: Id of this refresh record
+        registrationId:
+          type: string
+          description: Parent registration id
+        linkKind:
+          type: string
+          enum:
+            - fingerprint_refresh
+        sequence:
+          type: integer
+          minimum: 1
+          description: 1-based position in the registration's refresh lineage
+        originalProofHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Stored proof digest hex that overlapped the upload
+        digests:
+          type: array
+          minItems: 0
+          description: New `role=discovery` digests only (empty for pure-text tip)
+          items:
+            $ref: '#/components/schemas/ContentDigest'
+        fingerprintSetVersion:
+          type: string
+          description: Producer set applied by this refresh (also written on the registration)
+        previousFingerprintSetVersion:
+          type: string
+          description: Prior producer set version when one existed
+        tsaTimestamp:
+          type: string
+          format: date-time
+          description: Refresh-owned TSA timestamp (independent of the registration)
+        tsaProvider:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        lineage:
+          $ref: '#/components/schemas/FingerprintLineage'
+        keepOriginalsNotice:
+          type: string
+          description: Reminder to keep original files
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          description: Echoed from the parent when similarity-opted
+        similarityIndexStatus:
+          type: string
+          enum:
+            - pending
+            - indexed
+            - failed
+          description: Similarity index state after opt-in / retry
+    RegistrationLabelPatchRequest:
+      type: object
+      additionalProperties: false
+      description: Any subset of mutable label fields
+      properties:
+        labelPublic:
+          type: boolean
+          description: Show `label` on public verify responses (requires non-empty label)
+        internalLabel:
+          type: string
+          nullable: true
+          description: Private name; size limited by plan `maxInternalLabelLength`
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          description: Similarity result visibility; requires similarity opt-in
+    RegistrationLabelPatchResponse:
+      type: object
+      required:
+        - registrationId
+        - label
+        - labelPublic
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+        label:
+          type: string
+          description: Immutable label (unchanged by this patch)
+        labelPublic:
+          type: boolean
+        internalLabel:
+          type: string
+          nullable: true
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          description: Echoed when similarity-opted; omitted otherwise
+          nullable: true
+    ProjectCreatedResponse:
+      type: object
+      required:
+        - projectId
+        - registrationId
+        - versionNumber
+        - documentHash
+        - digests
+        - contentHash
+        - certificateUrl
+        - chainVerifyUrl
+      properties:
+        projectId:
+          type: string
+          format: uuid
+          description: New project id
+        label:
+          type: string
+          nullable: true
+          description: Immutable display label from create
+        labelPublic:
+          type: boolean
+        internalLabel:
+          type: string
+          nullable: true
+          description: Private name
+        registrationId:
+          type: string
+          format: uuid
+          description: Genesis version registration id
+        versionNumber:
+          type: integer
+          const: 1
+          description: Always 1 for genesis
+        documentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest
+        digests:
+          type: array
+          description: Typed digests for the genesis version
+          items:
+            $ref: '#/components/schemas/ContentDigest'
+        contentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Version commitment over proof digests (use as CAS header when appending)
+        certificateUrl:
+          type: string
+          description: Relative URL to the genesis certificate PDF
+        chainVerifyUrl:
+          type: string
+          description: Public chain-verify path
+          example: /projects/{projectId}/chain/verify
+    VersionAppendedResponse:
+      type: object
+      required:
+        - projectId
+        - registrationId
+        - versionNumber
+        - documentHash
+        - digests
+        - contentHash
+        - headContentHash
+        - certificateUrl
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        registrationId:
+          type: string
+          format: uuid
+          description: New version registration id
+        versionNumber:
+          type: integer
+          minimum: 2
+          description: Appended version number (N+1)
+        documentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest for this version
+        digests:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContentDigest'
+        contentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Chained version commitment (`SHA-256(commitmentBytes ‖ prevContentHash)`)
+        headContentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: New head commitment after append (same as `contentHash`)
+        certificateUrl:
+          type: string
+          description: Relative URL to this version's certificate PDF
+    ProjectListPage:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          description: Projects on this page
+          items:
+            $ref: '#/components/schemas/ProjectSummary'
+        nextPageCursor:
+          type: string
+          nullable: true
+          description: Cursor for the next page; null when done
+    ProjectDetail:
+      type: object
+      required:
+        - project
+        - versions
+      properties:
+        project:
+          $ref: '#/components/schemas/ProjectSummary'
+        versions:
+          type: array
+          description: Ordered version timeline
+          items:
+            $ref: '#/components/schemas/ProjectVersionSummary'
+    ChainVerificationOutcome:
+      type: object
+      required:
+        - projectId
+        - status
+        - versions
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - valid
+            - invalid
+            - not_found
+          description: Overall chain integrity result
+        label:
+          type: string
+          nullable: true
+        versionCount:
+          type: integer
+          nullable: true
+        message:
+          type: string
+          nullable: true
+        versions:
+          type: array
+          description: Per-version chain summary (empty when not found)
+          items:
+            $ref: '#/components/schemas/ChainVersionSummary'
+    RegistryListingResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          description: Registrations on this page
+          items:
+            $ref: '#/components/schemas/RegistryListingRow'
+        nextPageCursor:
+          type: string
+          nullable: true
+          description: Cursor for the next page; null when done
+    AssetVerificationResponse:
+      oneOf:
+        - $ref: '#/components/schemas/AssetVerificationHit'
+        - $ref: '#/components/schemas/VerificationNotFound'
+    CertificateVerificationResponse:
+      oneOf:
+        - $ref: '#/components/schemas/CertificateVerificationHit'
+        - $ref: '#/components/schemas/VerificationNotFound'
+    AnchorStatusResponse:
+      oneOf:
+        - $ref: '#/components/schemas/AnchorStatusHit'
+        - $ref: '#/components/schemas/VerificationNotFound'
+    VerificationNotFound:
+      type: object
+      required:
+        - result
+        - message
+      properties:
+        result:
+          type: string
+          const: not_found
+        message:
+          type: string
+    PublicStatsResponse:
+      type: object
+      required:
+        - timestampStandard
+        - anchoring
+      properties:
+        timestampStandard:
+          type: string
+          const: RFC 3161
+          description: Timestamp standard used by MilliHash
+        anchoring:
+          type: string
+          const: bitcoin-opentimestamps
+          description: Anchoring mechanism
+        latestAnchorConfirmedAt:
+          type: string
+          format: date-time
+          description: Omitted when no Bitcoin anchor confirmed in the recent window (default 7 days)
+        usage:
+          type: object
+          description: Present only when at least one field meets its threshold
+          properties:
+            registrations:
+              type: integer
+              format: int64
+              description: Registration count when above threshold
+            confirmedAnchors:
+              type: integer
+              format: int64
+              description: Confirmed-anchor count when above threshold
+            lastRegistrationAt:
+              type: string
+              format: date-time
+              description: Omitted when the latest registration is older than the recent window (default 24h)
+    SampleProofResponse:
+      type: object
+      required:
+        - text
+        - certificateId
+        - registeredAt
+        - anchorState
+      properties:
+        text:
+          type: string
+          description: Exact registered text — submit unchanged to `POST /verify`
+        certificateId:
+          type: string
+          description: Sample certificate id
+        registeredAt:
+          type: string
+          format: date-time
+        anchorState:
+          type: string
+          enum:
+            - Pending
+            - Stamped
+            - Confirmed
+            - Failed
+    SimilaritySearchRequest:
+      type: object
+      required:
+        - query
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          description: UTF-8 search text. Blank → 400 QUERY_EMPTY. Size limited by plan maxSimilarityQuerySize after normalization.
+        mode:
+          type: string
+          enum:
+            - idea
+            - wording
+          default: idea
+          description: |
+            `idea` — semantic / topical similarity (lower cosine floor).
+            `wording` — near-duplicate wording (higher cosine floor); drops others' hidden matches.
+        includeSamples:
+          type: boolean
+          default: false
+          description: When true, include MilliHash sample documents in the candidate pool.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 10
+          description: Max rows in this page.
+        minCosine:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: |
+            Optional cosine floor for a hit. When omitted, idea uses ~0.82 and wording uses ~0.95.
+        cursor:
+          type: string
+          description: Opaque cursor from a previous `nextPageCursor` for the next page.
+    SimilaritySearchResponse:
+      type: object
+      required:
+        - results
+        - privateMatchCount
+        - comparedAgainstCount
+        - message
+        - modelVersion
+      additionalProperties: false
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SimilarityResultRow'
+          description: Ranked candidate rows for this page
+        privateMatchCount:
+          type: integer
+          minimum: 0
+          description: Count of other users' hidden matches (idea mode); not listed as rows
+        comparedAgainstCount:
+          type: integer
+          minimum: 0
+          description: How many opted-in registrations were compared
+        message:
+          type: string
+          example: Compared against 42 opted-in registrations on MilliHash.
+          description: Human-readable summary of the comparison scope
+        modelVersion:
+          type: string
+          description: Embedding model version used for this search
+        nextPageCursor:
+          type: string
+          description: Present when more hits remain; pass as `cursor` on the next request
+    SimilarityResultRow:
+      type: object
+      required:
+        - registrationId
+        - recordedAt
+        - coarseScore
+        - matchedPassageShare
+        - meanBestCosine
+        - candidateOnly
+      additionalProperties: false
+      properties:
+        registrationId:
+          type: string
+          description: Matching registration id
+        recordedAt:
+          type: string
+          format: date-time
+          description: Registration TSA timestamp (ISO-8601, ms UTC)
+        coarseScore:
+          type: number
+          minimum: 0
+          maximum: 1
+          multipleOf: 0.1
+          description: Share-based score, floored to tenths (`floor(matchedPassageShare × 10) / 10`)
+        matchedPassageShare:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Fraction of query passages that found a close match
+        meanBestCosine:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Mean of best close-match cosines — prefer this for “how similar” UI
+        candidateOnly:
+          type: boolean
+          const: true
+          description: Always true — similarity is never proof
+        label:
+          type: string
+          description: Present for your rows, or others with `label_visible` and a non-empty label
+        isSample:
+          type: boolean
+          description: True when the row is a built-in MilliHash sample
+        isOwn:
+          type: boolean
+          description: True when the row is your registration
+    SimilaritySamplesResponse:
+      type: object
+      required:
+        - samples
+      properties:
+        samples:
+          type: array
+          minItems: 5
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/SimilaritySample'
+          description: Built-in samples for try-out searches
+    SimilarityOverlapResponse:
+      type: object
+      required:
+        - status
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+            - pending
+            - indexed
+            - failed
+          description: Indexing state of the registration
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SimilarityResultRow'
+          description: Earlier overlapping candidates (empty while pending)
+        privateMatchCount:
+          type: integer
+          minimum: 0
+          description: Hidden overlaps not returned as rows
+    RegistrantKey:
+      type: object
+      required:
+        - identityProvider
+        - userId
+      properties:
+        identityProvider:
+          type: string
+          description: Identity provider id
+          example: rapidapi
+        userId:
+          type: string
+          description: Stable user id within the provider
+          example: usr_alice
+    C2paListingMetadata:
+      type: object
+      required:
+        - c2paClaimGenerator
+        - c2paSigningTime
+        - c2paSignerDisplayName
+        - c2paSignerTrusted
+        - c2paHasIngredients
+        - trustNotice
+      properties:
+        c2paClaimGenerator:
+          type: string
+        c2paSigningTime:
+          type: string
+        c2paSignerDisplayName:
+          type: string
+        c2paSignerTrusted:
+          type: boolean
+        c2paDigitalSourceType:
+          type: string
+        c2paHasIngredients:
+          type: boolean
+        trustNotice:
+          type: string
+          description: Human-readable C2PA trust-list notice captured at registration
+    RegistryListingRow:
+      type: object
+      required:
+        - registrationId
+        - registrantKey
+        - label
+        - labelPublic
+        - displayName
+        - hashTruncated
+        - digests
+        - submissionMode
+        - tsaTimestamp
+        - tsaProvider
+        - certificateUrl
+        - anchorConfirmationUrl
+        - anchorState
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+          description: Registration id
+        registrantKey:
+          $ref: '#/components/schemas/RegistrantKey'
+        label:
+          type: string
+          nullable: true
+          description: Immutable public/display label set at create
+        labelPublic:
+          type: boolean
+          description: Whether `label` is shown on public verify responses
+        internalLabel:
+          type: string
+          description: Private name; never on certificates or public APIs
+        displayName:
+          type: string
+          description: '`internalLabel` if set, otherwise `label`'
+        hashTruncated:
+          type: string
+          description: Truncated primary proof digest (first 8 … last 8 hex)
+          example: d41d8cd9…098f00bc
+        digests:
+          type: array
+          description: Typed proof and discovery digests
+          items:
+            type: object
+            required:
+              - role
+              - algorithm
+              - transform
+              - digestHex
+            properties:
+              role:
+                type: string
+              algorithm:
+                type: string
+              transform:
+                type: string
+              digestHex:
+                type: string
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+            - client-supplied
+          description: How the registration was created
+        tsaTimestamp:
+          type: string
+          format: date-time
+          description: TSA timestamp (UTC, ms)
+        tsaProvider:
+          type: string
+          description: TSA provider that issued the token
+        certificateUrl:
+          type: string
+          description: Relative URL to download the certificate PDF
+          example: /certificates/6d0915e7-4f86-4f99-987e-57f8f83e8354
+        anchorConfirmationUrl:
+          type: string
+          format: uri
+          description: Public page for Bitcoin anchor status
+          example: https://app.millihash.com/anchor/6d0915e7-4f86-4f99-987e-57f8f83e8354
+        anchorState:
+          type: string
+          enum:
+            - Pending
+            - Stamped
+            - Confirmed
+            - Failed
+          description: Current Bitcoin anchor job state
+        anchoredCertificateUrl:
+          type: string
+          description: Present when `anchorState` is Confirmed
+          example: /certificates/6d0915e7-4f86-4f99-987e-57f8f83e8354/anchored
+        bitcoinBlockConfirmationTime:
+          type: string
+          format: date-time
+          description: Informational Bitcoin corroboration time when available
+          example: '2026-02-01T00:00:00.000Z'
+        fingerprintSetVersion:
+          type: string
+          description: Discovery fingerprint producer set version when applicable
+          nullable: true
+        outdatedFingerprint:
+          type: boolean
+          description: True when a newer producer set is available for this media type / plan
+          enum:
+            - true
+        projectId:
+          type: string
+          format: uuid
+          description: Present when this registration is a project chain version
+          nullable: true
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          description: Similarity visibility; present only when opted in
+          nullable: true
+        similarityIndexStatus:
+          type: string
+          enum:
+            - pending
+            - indexed
+            - failed
+          description: Similarity index state; present only when opted in
+          nullable: true
+        c2pa:
+          $ref: '#/components/schemas/C2paListingMetadata'
+    ServerComputedMultipartRequest:
+      type: object
+      required:
+        - submissionMode
+        - registrantRole
+        - file
+      properties:
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+          description: Must be `server-computed` for multipart uploads
+        registrantRole:
+          type: string
+          enum:
+            - creator
+            - witness
+          description: |
+            Self-declared relationship to the asset. Not verified; immutable after create.
+            Omitted/blank/unknown → 400 `REGISTRANT_ROLE_REQUIRED`.
+        label:
+          type: string
+          maxLength: 200
+          description: Immutable display label; omit/blank → permanently empty
+        labelPublic:
+          type: boolean
+          default: false
+          description: Show `label` on public verify; forced false when label empty. Mutable via PATCH.
+        internalLabel:
+          type: string
+          description: Private name; never on certificates or public APIs
+        mediaType:
+          type: string
+          description: |
+            Optional MIME. Sniffed when omitted or `application/octet-stream`.
+            Unresolved → 400 `MEDIA_TYPE_UNRESOLVED`; sniff mismatch → 400 `MEDIA_TYPE_MISMATCH`.
+            `text/*` file bytes must be valid UTF-8.
+        file:
+          type: string
+          format: binary
+          description: Asset bytes (prefer JSON `{ text }` for pure text)
+        similarityOptIn:
+          type: boolean
+          default: false
+          description: Opt into similarity indexing. Text-only; binary with true → 400 `SIMILARITY_TEXT_ONLY`.
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          default: hidden
+          description: How this registration appears in similarity results when opted in
+    ServerComputedJsonRequest:
+      type: object
+      required:
+        - submissionMode
+        - registrantRole
+        - text
+      properties:
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+          description: Must be `server-computed` for server-hashed text
+        registrantRole:
+          type: string
+          enum:
+            - creator
+            - witness
+          description: |
+            Self-declared relationship to the asset. Not verified; immutable after create.
+            Omitted/blank/unknown → 400 `REGISTRANT_ROLE_REQUIRED`.
+        text:
+          type: string
+          description: UTF-8 text asset (no body `contentType` field)
+        mediaType:
+          type: string
+          description: Optional; must be `text/*` when present (defaults to `text/plain`)
+        label:
+          type: string
+          maxLength: 200
+          description: Immutable display label; omit/blank → permanently empty
+        labelPublic:
+          type: boolean
+          default: false
+          description: Show `label` on public verify; mutable via PATCH
+        internalLabel:
+          type: string
+          description: Private name; never on certificates or public APIs
+        similarityOptIn:
+          type: boolean
+          default: false
+          description: Opt into similarity indexing (text only)
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          default: hidden
+          description: How this registration appears in similarity results when opted in
+    ClientSuppliedJsonRequest:
+      type: object
+      required:
+        - submissionMode
+        - registrantRole
+        - hash
+      properties:
+        submissionMode:
+          type: string
+          enum:
+            - client-supplied
+          description: Must be `client-supplied` when sending a precomputed hash
+        registrantRole:
+          type: string
+          enum:
+            - creator
+            - witness
+          description: |
+            Self-declared relationship to the asset. Not verified; immutable after create.
+            Omitted/blank/unknown → 400 `REGISTRANT_ROLE_REQUIRED`.
+        hash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Client-computed SHA-256 hex (no file upload)
+        mediaType:
+          type: string
+          description: Optional MIME hint for the hashed asset
+        label:
+          type: string
+          maxLength: 200
+          description: Immutable display label; omit/blank → permanently empty
+        labelPublic:
+          type: boolean
+          default: false
+          description: Show `label` on public verify; mutable via PATCH
+        internalLabel:
+          type: string
+          description: Private name; never on certificates or public APIs
+    C2paMetadata:
+      type: object
+      required:
+        - c2paClaimGenerator
+        - c2paSigningTime
+        - c2paSignerDisplayName
+        - c2paSignerTrusted
+        - c2paHasIngredients
+      additionalProperties: false
+      properties:
+        c2paClaimGenerator:
+          type: string
+        c2paSigningTime:
+          type: string
+          format: date-time
+        c2paSignerDisplayName:
+          type: string
+        c2paSignerTrusted:
+          type: boolean
+        c2paDigitalSourceType:
+          type: string
+        c2paHasIngredients:
+          type: boolean
+        trustNotice:
+          type: string
+          description: Human-readable C2PA trust-list notice captured at registration
+    PriorRegistrationNotice:
+      type: object
+      description: |
+        Present when other registrants already hold a matching proof digest.
+        Never identifies those registrants.
+      required:
+        - earliestPriorTsaTimestamp
+        - laterMatchCount
+      additionalProperties: false
+      properties:
+        earliestPriorTsaTimestamp:
+          type: string
+          format: date-time
+          description: Earliest other-registrant TSA timestamp among matches (UTC, ms)
+        laterMatchCount:
+          type: integer
+          minimum: 0
+          description: Additional other-registrant matches after the earliest
+    RegistrationSummary:
+      type: object
+      required:
+        - registrationId
+        - hash
+        - digests
+        - submissionMode
+        - tsaTimestamp
+        - tsaProvider
+        - certificateUrl
+      description: |
+        Existing registration returned on 409 duplicate. Includes `label` only when
+        `labelPublic` and non-empty. Never includes `internalLabel`.
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+        hash:
+          type: string
+          description: Primary proof digest
+        digests:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContentDigest'
+        submissionMode:
+          type: string
+        registrantSnapshot:
+          type: object
+          properties:
+            name:
+              type: string
+            email:
+              type: string
+        tsaTimestamp:
+          type: string
+          format: date-time
+        tsaProvider:
+          type: string
+        certificateUrl:
+          type: string
+        label:
+          type: string
+          description: Present only when `labelPublic` and non-empty
+    FingerprintRefreshMultipartRequest:
+      type: object
+      required:
+        - file
+      description: |
+        Same transport as create multipart (`file` + optional `mediaType`).
+        Create-only fields are ignored if present.
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Original asset bytes
+        mediaType:
+          type: string
+          description: Optional MIME; sniffed when omitted (same rules as create)
+        similarityOptIn:
+          type: boolean
+          default: false
+          description: |
+            Opt an existing text registration into similarity. Binary with true → 400.
+            Proof mismatch → 409 with no enqueue.
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          default: hidden
+          description: Similarity visibility when opting in
+    FingerprintRefreshJsonRequest:
+      type: object
+      required:
+        - text
+      description: |
+        Same transport as create JSON text. Create-only fields are ignored if present.
+      properties:
+        text:
+          type: string
+          description: Original UTF-8 text (trimmed like create before hashing)
+        mediaType:
+          type: string
+          description: Optional; must be `text/*` when present (defaults to `text/plain`)
+        similarityOptIn:
+          type: boolean
+          default: false
+          description: Opt an existing text registration into similarity
+        discoverability:
+          type: string
+          enum:
+            - hidden
+            - label_visible
+          default: hidden
+          description: Similarity visibility when opting in
+    FingerprintLineage:
+      type: object
+      description: Refresh lineage and outdated-badge fields for portfolio UIs
+      required:
+        - refreshCount
+        - outdated
+      additionalProperties: false
+      properties:
+        fingerprintSetVersion:
+          type: string
+          description: Current producer set version on the registration
+        refreshCount:
+          type: integer
+          minimum: 0
+          description: Number of committed refreshes
+        latestFingerprintRefreshId:
+          type: string
+          description: Id of the most recent refresh
+        latestRefreshedAt:
+          type: string
+          format: date-time
+        outdated:
+          type: boolean
+          description: True when the plan entitles a newer/different producer set for this media type
+    ProjectSummary:
+      type: object
+      required:
+        - projectId
+        - headVersionNumber
+        - headRegistrationId
+        - headContentHash
+        - versionCount
+        - createdAt
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        label:
+          type: string
+          nullable: true
+          description: Project display label when set
+        headVersionNumber:
+          type: integer
+          description: Current head version number
+        headRegistrationId:
+          type: string
+          format: uuid
+          description: Registration id of the head version
+        headContentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Head version commitment (use as CAS header when appending)
+        versionCount:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+    ProjectVersionSummary:
+      type: object
+      required:
+        - registrationId
+        - certificateId
+        - versionNumber
+        - documentHash
+        - contentHash
+        - tsaTimestamp
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+        certificateId:
+          type: string
+          format: uuid
+        versionNumber:
+          type: integer
+        documentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest for this version
+        contentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Version commitment hex
+        prevContentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          nullable: true
+          description: Prior version commitment; null on genesis
+        tsaTimestamp:
+          type: string
+          format: date-time
+    ChainVersionSummary:
+      type: object
+      required:
+        - versionNumber
+        - registrationId
+        - documentHash
+        - contentHash
+        - certificateId
+        - tsaTimestamp
+      properties:
+        versionNumber:
+          type: integer
+        registrationId:
+          type: string
+          format: uuid
+        documentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest
+        contentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Version commitment
+        prevContentHash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          nullable: true
+          description: Prior version commitment; null on genesis
+        certificateId:
+          type: string
+          format: uuid
+        tsaTimestamp:
+          type: string
+          format: date-time
+    VerifyBinaryMultipartRequest:
+      type: object
+      required:
+        - contentType
+        - file
+      properties:
+        contentType:
+          type: string
+          enum:
+            - binary
+          description: Must be `binary` for multipart verify
+        file:
+          type: string
+          format: binary
+          description: Raw bytes to hash and look up
+    VerifyTextJsonRequest:
+      type: object
+      required:
+        - contentType
+        - text
+      properties:
+        contentType:
+          type: string
+          enum:
+            - text
+          description: Must be `text` for JSON verify
+        text:
+          type: string
+          description: Text to normalize and hash (same pipeline as registration)
+    RegistrantSnapshot:
+      type: object
+      required:
+        - name
+        - email
+      properties:
+        name:
+          type: string
+          description: Registrant display name at registration time
+        email:
+          type: string
+          format: email
+          description: Registrant email at registration time
+    LaterMatchSummary:
+      type: object
+      description: Later multi-match row (not the earliest lead). No registrant PII; no certificate id.
+      required:
+        - registrationId
+        - tsaTimestamp
+      properties:
+        registrationId:
+          type: string
+        tsaTimestamp:
+          type: string
+          description: UTC ISO-8601 with millisecond precision
+        label:
+          type: string
+          description: Present only when `labelPublic` and label is non-empty
+    schemas-C2paMetadata:
+      type: object
+      required:
+        - c2paClaimGenerator
+        - c2paSignerTrusted
+        - trustNotice
+      properties:
+        c2paClaimGenerator:
+          type: string
+        c2paSigningTime:
+          type: string
+          format: date-time
+        c2paSignerDisplayName:
+          type: string
+        c2paSignerTrusted:
+          type: boolean
+        c2paDigitalSourceType:
+          type: string
+        c2paHasIngredients:
+          type: boolean
+        trustNotice:
+          type: string
+          description: Human-readable C2PA trust-list notice
+    AssetVerificationHit:
+      type: object
+      required:
+        - hash
+        - digests
+        - hitType
+        - registrantSnapshot
+        - tsaTimestamp
+        - tsaProvider
+        - submissionMode
+        - certificateVerificationUrl
+        - semanticsNotice
+      properties:
+        hash:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Primary proof digest of the matched (lead) registration
+        digests:
+          type: array
+          description: Typed digests on the lead registration
+          items:
+            type: object
+            required:
+              - role
+              - algorithm
+              - transform
+              - digestHex
+            properties:
+              role:
+                type: string
+              algorithm:
+                type: string
+              transform:
+                type: string
+              digestHex:
+                type: string
+        matchedAlgorithm:
+          type: string
+          description: Algorithm of the proof digest that matched the upload
+        matchedTransform:
+          type: string
+          description: Transform of the proof digest that matched the upload
+        matchedClass:
+          type: string
+          const: proof
+          description: Always `proof` on this endpoint
+        registrantRole:
+          type: string
+          description: Lead registration `registrantRole`
+        label:
+          type: string
+          description: Present only when `labelPublic` and label is non-empty
+        hitType:
+          type: string
+          enum:
+            - standalone
+            - chain_version
+        projectId:
+          type: string
+          format: uuid
+          description: Present when `hitType` is `chain_version`
+        versionNumber:
+          type: integer
+          description: Present when `hitType` is `chain_version`
+        chainVerifyUrl:
+          type: string
+          description: Public chain-verify URL when `hitType` is `chain_version`
+        registrantSnapshot:
+          $ref: '#/components/schemas/RegistrantSnapshot'
+        tsaTimestamp:
+          type: string
+          description: UTC ISO-8601 with millisecond precision
+        tsaProvider:
+          type: string
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+            - client-supplied
+        submissionModeNotice:
+          type: string
+          description: Present only when `submissionMode` is `client-supplied`
+        semanticsNotice:
+          type: string
+          description: Fixed existence-only semantics notice
+        certificateVerificationUrl:
+          type: string
+          format: uri
+        additionalMatchCount:
+          type: integer
+          minimum: 0
+          description: Later registrations sharing the proof digest; omit or 0 when sole match
+        additionalMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/LaterMatchSummary'
+          description: Present when `additionalMatchCount` > 0
+        c2pa:
+          $ref: '#/components/schemas/schemas-C2paMetadata'
+    TsaValidationOutcome:
+      type: object
+      required:
+        - signatureValid
+        - chainValidatedTo
+        - timeOfStampWithinSigningCertValidity
+        - revocationChecked
+      properties:
+        signatureValid:
+          type: boolean
+          description: Whether the TSA signature validates
+        chainValidatedTo:
+          type: string
+          description: Trust anchor the chain validated to
+        timeOfStampWithinSigningCertValidity:
+          type: boolean
+        revocationChecked:
+          type: boolean
+          default: false
+    LtvChainLink:
+      type: object
+      required:
+        - provider
+        - signedAt
+        - validationOutcome
+      properties:
+        provider:
+          type: string
+        signedAt:
+          type: string
+          format: date-time
+        validationOutcome:
+          type: string
+          enum:
+            - valid
+            - invalid
+    CertificateVerificationHit:
+      type: object
+      required:
+        - certificateId
+        - hash
+        - digests
+        - registrantSnapshot
+        - tsaTimestamp
+        - tsaProvider
+        - submissionMode
+        - shareableUrl
+        - tsaValidation
+        - semanticsNotice
+      properties:
+        certificateId:
+          type: string
+          format: uuid
+        hash:
+          type: string
+          description: Primary proof digest
+        digests:
+          type: array
+          items:
+            type: object
+            required:
+              - role
+              - algorithm
+              - transform
+              - digestHex
+            properties:
+              role:
+                type: string
+              algorithm:
+                type: string
+              transform:
+                type: string
+              digestHex:
+                type: string
+        label:
+          type: string
+          description: Present only when `labelPublic` and label is non-empty
+        registrantRole:
+          type: string
+        matchedAlgorithm:
+          type: string
+          description: Present when lookup was by digest (hash path)
+        matchedTransform:
+          type: string
+          description: Present when lookup was by digest (hash path)
+        matchedClass:
+          type: string
+          const: proof
+        registrantSnapshot:
+          $ref: '#/components/schemas/RegistrantSnapshot'
+        tsaTimestamp:
+          type: string
+        tsaProvider:
+          type: string
+        submissionMode:
+          type: string
+          enum:
+            - server-computed
+            - client-supplied
+        submissionModeNotice:
+          type: string
+        shareableUrl:
+          type: string
+          format: uri
+          description: Always keyed by certificate id
+        tsaValidation:
+          $ref: '#/components/schemas/TsaValidationOutcome'
+        ltvChain:
+          type: array
+          items:
+            $ref: '#/components/schemas/LtvChainLink'
+        c2pa:
+          $ref: '#/components/schemas/schemas-C2paMetadata'
+        semanticsNotice:
+          type: string
+        additionalMatchCount:
+          type: integer
+          minimum: 0
+          description: Hash path only — later proof-digest matches; omit on certificate-id path
+        additionalMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/LaterMatchSummary'
+          description: Hash path only when `additionalMatchCount` > 0
+    AnchorStatusHit:
+      type: object
+      required:
+        - state
+        - shareableUrl
+        - certificateStillValid
+      properties:
+        state:
+          type: string
+          enum:
+            - Pending
+            - Stamped
+            - Confirmed
+            - Failed
+          description: Anchor job state
+        shareableUrl:
+          type: string
+          format: uri
+        certificateStillValid:
+          type: boolean
+          const: true
+          description: Always true on a hit — TSA validity is independent of Bitcoin confirmation
+        otsBase64:
+          type: string
+          description: Base64 OpenTimestamps proof when available
+        otsDownloadUrl:
+          type: string
+          format: uri
+          description: URL to download raw `.ots` bytes when Confirmed
+        bitcoinBlockConfirmationTime:
+          type: string
+          format: date-time
+        bitcoinBlockConfirmationTimeNote:
+          type: string
+        estimatedConfirmationWindow:
+          type: string
+        failureReason:
+          type: string
+        attemptsExhausted:
+          type: boolean
+        totalAttempts:
+          type: integer
+          const: 4
+    SimilaritySample:
+      type: object
+      required:
+        - id
+        - label
+        - text
+        - paraphrase
+        - weak
+        - unrelated
+      properties:
+        id:
+          type: string
+          description: Sample id
+        label:
+          type: string
+          description: Short display label
+        text:
+          type: string
+          description: Canonical sample passage
+        paraphrase:
+          type: string
+          description: Strong paraphrase query that should match
+        weak:
+          type: string
+          description: Weakly related query
+        unrelated:
+          type: string
+          description: Unrelated query that should not match strongly
+  responses:
+    Error:
+      description: Error envelope
+      content:
+        application/vnd.millihash.v1+json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
